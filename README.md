@@ -15,7 +15,7 @@ A API configurada deve fornecer:
 
 O contrato `/api/delete-batch` não foi confirmado como implantado na API Discloud. Sem essa rota, a exclusão total administrativa e a limpeza automática retornam erro e **não** tentam apagar IDs em sequência. Configure/valide primeiro a rota no serviço Purpou. Não ative a limpeza antes de confirmar a exclusão atômica.
 
-A URL Purpou fornecida é a mesma usada pela referência CLEAN SENSI consultada nesta integração. Para evitar que os painéis listem ou apaguem as keys um do outro caso compartilhem a coleção, este painel só autentica, lista, altera, reseta e limpa keys com prefixo `LUCK-`. Keys com outros prefixos não aparecem no LucckyPanel. Não remova esse escopo sem confirmar que a coleção é exclusiva deste painel.
+A URL configurada para o LucckyPanel é própria e diferente da API usada pelo outro projeto, conforme informado. Este painel usa a coleção definida em `LICENSES_API_URL` e reconhece keys com prefixo `LUCK-`, que é o prefixo gerado pelo sistema deste repositório. Keys com outros prefixos não aparecem na listagem nem podem ser usadas no login.
 
 ## Variáveis de ambiente
 
