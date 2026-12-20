@@ -9,7 +9,7 @@ import {
   listLucckyLicenses as listLicenses,
   updateLicenseById,
   type LicenseRecord,
-} from "../server/licenses-api";
+} from "../server/licenses-api.js";
 
 const ADMIN_KEY = process.env.RBXIS_ADMIN_KEY?.trim() || "LUCKADMIN00";
 const SESSION_COOKIE = "rbxis_session_v3";

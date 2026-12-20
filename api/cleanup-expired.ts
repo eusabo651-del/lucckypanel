@@ -1,12 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
-import { activationExpirySeconds } from "../shared/rbxis";
+import { activationExpirySeconds } from "../shared/rbxis.js";
 import {
   deleteLicensesByIds,
   LicenseApiError,
   listLucckyLicenses as listLicenses,
   MAX_TOTAL_LICENSES,
   type LicenseRecord,
-} from "../server/licenses-api";
+} from "../server/licenses-api.js";
 
 type ApiRequest = { method?: string; headers?: Record<string, string | string[] | undefined> };
 type ApiResponse = {
