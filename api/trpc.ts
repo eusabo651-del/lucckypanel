@@ -1,37 +1,41 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import superjson from "superjson";
+import {
+  createLicenses,
+  deleteLicenseById,
+  deleteLicensesByIds,
+  LicenseApiError,
+  licenseRecordToProductLicense,
+  listLucckyLicenses as listLicenses,
+  updateLicenseById,
+  type LicenseRecord,
+} from "../server/licenses-api";
 
-type MockKey = {
-  id?: string; key: string; username?: string; used?: boolean; device?: string; expire?: number;
-  type?: string; createdAt?: number; activatedAt?: number; expiresAt?: number;
-  status?: "active" | "revoked" | "blocked";
-  history?: Array<Record<string, any>>; onlineAt?: number;
-};
-
-const MOCKAPI_KEYS_URL = "https://6ac92b96fd7c536b1bda8e99.mockapi.io/androidkeys";
 const ADMIN_KEY = process.env.RBXIS_ADMIN_KEY?.trim() || "LUCKADMIN00";
 const SESSION_COOKIE = "rbxis_session_v3";
 const secret = () => process.env.RBXIS_SESSION_SECRET || "rbxis-session-secret-change-this-in-vercel";
 const encode = (value: string) => Buffer.from(value).toString("base64url");
 const sign = (payload: string) => createHmac("sha256", secret()).update(payload).digest("base64url");
 
+type Session = { role: "admin" | "user"; username?: string; accessKey?: string; expiresAt: number };
+
 function tokenForAdmin() {
   const payload = encode(JSON.stringify({ role: "admin", username: ADMIN_KEY, expiresAt: Date.now() + 2_592_000_000 }));
   return `${payload}.${sign(payload)}`;
 }
 
-function tokenForUser(key: MockKey) {
+function tokenForUser(key: LicenseRecord) {
   const expiresAt = key.expiresAt ? key.expiresAt * 1000 : Date.now() + 31_536_000_000;
   const payload = encode(JSON.stringify({ role: "user", accessKey: key.key, username: key.key, expiresAt }));
   return `${payload}.${sign(payload)}`;
 }
 
-function readSession(req: any) {
+function readSession(req: any): Session | null {
   const authorization = req.headers?.authorization;
   const cookie = req.headers?.cookie ?? "";
   const token = typeof authorization === "string" && authorization.startsWith("Bearer ")
     ? authorization.slice(7).trim()
-    : String(cookie).split(";").map((part) => part.trim()).find((part) => part.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
+    : String(cookie).split(";").map((part: string) => part.trim()).find((part: string) => part.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
   if (!token) return null;
   const [payload, signature] = token.split(".");
   if (!payload || !signature) return null;
@@ -39,9 +43,11 @@ function readSession(req: any) {
   const a = Buffer.from(expected), b = Buffer.from(signature);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
   try {
-    const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Session;
     return (session.role === "admin" || session.role === "user") && session.expiresAt > Date.now() ? session : null;
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 
 function readAdminSession(req: any) {
@@ -49,66 +55,31 @@ function readAdminSession(req: any) {
   return session?.role === "admin" ? session : null;
 }
 
-async function mockRequest<T>(path = "", init?: RequestInit): Promise<T> {
-  const method = init?.method ?? "GET";
-  const requestPath = path || (method === "GET" ? "?sortBy=createdAt&order=desc" : "");
-  const response = await fetch(`${MOCKAPI_KEYS_URL}${requestPath}`, {
-    ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`MockAPI respondeu ${response.status}${detail ? `: ${detail.slice(0, 160)}` : ""}`);
-  }
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
-}
-
-async function listAllMockKeys() {
-  const rows: MockKey[] = [];
-  const seen = new Set<string>();
-  for (let page = 1; page <= 1000; page++) {
-    const current = await mockRequest<MockKey[]>(`?page=${page}&limit=100&sortBy=createdAt&order=desc`);
-    const fresh = current.filter((row) => {
-      const id = String(row.id ?? row.key ?? "");
-      if (!id || seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
-    rows.push(...fresh);
-    if (current.length < 100 || fresh.length === 0) break;
-  }
-  return rows;
-}
-
-function normalize(value: MockKey): MockKey {
-  return { ...value, used: Boolean(value.used), device: value.device ?? "", expire: Number(value.expire ?? 0), createdAt: Number(value.createdAt ?? 0), activatedAt: Number(value.activatedAt ?? 0), expiresAt: Number(value.expiresAt ?? 0) };
-}
-function numericId(value: MockKey) {
-  const raw = value.id ?? value.key; let hash = 0;
-  for (const char of raw) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  return Math.max(1, hash);
-}
-function asLicense(value: MockKey) {
-  const key = normalize(value);
-  const expires = key.expiresAt ? new Date(key.expiresAt * 1000) : null;
-  const durationUnit = key.type === "hourly" ? "hours" : key.type === "weekly" ? "weeks" : key.type === "monthly" ? "months" : key.type === "yearly" ? "years" : "days";
-  return { id: numericId(key), userId: numericId({ ...key, key: `${key.key}:user` }), username: key.username ?? key.key, accessKey: key.key, planId: key.type ?? "custom", durationValue: key.expire ?? 0, durationUnit, expiresAt: expires, status: key.status ?? (key.expiresAt && key.expiresAt <= Math.floor(Date.now() / 1000) ? "revoked" : "active"), deviceId: key.device || null, used: Boolean(key.used || key.device || key.activatedAt), lastLoginAt: key.activatedAt ? new Date(key.activatedAt * 1000) : null, createdAt: new Date((key.createdAt ?? 0) * 1000), updatedAt: new Date() };
-}
+const listAllLicenses = () => listLicenses();
+const asLicense = (value: LicenseRecord) => licenseRecordToProductLicense(value);
+const numericId = (value: LicenseRecord) => asLicense(value).id;
 function bodyInput(input: any) {
-  if (input && typeof input === "object" && input["0"] !== undefined) {
-    return input["0"]?.json ?? input["0"] ?? {};
-  }
+  if (input && typeof input === "object" && input["0"] !== undefined) return input["0"]?.json ?? input["0"] ?? {};
   return input?.json ?? input ?? {};
 }
-function durationDays(value: number, unit: string) { return unit === "hours" ? value / 24 : unit === "days" ? value : unit === "weeks" ? value * 7 : unit === "months" ? value * 30 : value * 365; }
-function addDuration(start: Date, value: number, unit: string) { const d = new Date(start); if (unit === "hours") d.setTime(d.getTime() + value * 60 * 60 * 1000); else if (unit === "days") d.setDate(d.getDate() + value); else if (unit === "weeks") d.setDate(d.getDate() + value * 7); else if (unit === "months") d.setMonth(d.getMonth() + value); else d.setFullYear(d.getFullYear() + value); return Math.floor(d.getTime() / 1000); }
+function durationDays(value: number, unit: string) {
+  return unit === "hours" ? value / 24 : unit === "days" ? value : unit === "weeks" ? value * 7 : unit === "months" ? value * 30 : value * 365;
+}
+function addDuration(start: Date, value: number, unit: string) {
+  const date = new Date(start);
+  if (unit === "hours") date.setTime(date.getTime() + value * 60 * 60 * 1000);
+  else if (unit === "days") date.setDate(date.getDate() + value);
+  else if (unit === "weeks") date.setDate(date.getDate() + value * 7);
+  else if (unit === "months") date.setMonth(date.getMonth() + value);
+  else date.setFullYear(date.getFullYear() + value);
+  return Math.floor(date.getTime() / 1000);
+}
 function activationExpirySeconds(type: string, expire: number, activatedAt: number) {
   if (type === "perm") return 0;
   const secondsPerUnit = type === "hourly" ? 60 * 60 : 24 * 60 * 60;
   return activatedAt + Math.max(1, Number(expire) || 1) * secondsPerUnit;
 }
+
 async function notifyInvalidAdminLogin(req: any) {
   const webhook = process.env.DISCORD_ADMIN_LOGIN_WEBHOOK?.trim();
   if (!webhook) return;
@@ -153,6 +124,7 @@ async function notifyInvalidAdminLogin(req: any) {
     clearTimeout(timeout);
   }
 }
+
 function buildSensitivity(seed: string, device = "") {
   const digest = createHash("sha256").update(seed).digest();
   const n = (index: number) => digest[index] ?? 0;
@@ -165,13 +137,15 @@ function buildSensitivity(seed: string, device = "") {
   const value = (index: number, offset: number) => Math.min(200, Math.max(1, base - offset + (n(index) % spread)));
   return { general: value(0, 0), redDot: value(1, 7), scope2x: value(2, 15), scope4x: value(3, 25), awm: value(4, 37) };
 }
-function currentUserKey(session: any, raw: MockKey[]) { return raw.find((item) => item.key === session?.accessKey); }
+function currentUserKey(session: Session, rows: LicenseRecord[]) {
+  return rows.find(item => item.key === session.accessKey);
+}
 
 function respond(res: any, status: number, value: unknown) {
   res.statusCode = status;
   res.setHeader("content-type", "application/json; charset=utf-8");
-  // httpBatchLink sends even a single mutation as a batch request. tRPC expects
-  // an array response whenever ?batch=1 is present.
+  res.setHeader("cache-control", "no-store");
+  // httpBatchLink sends even a single mutation as a batch request.
   res.end(JSON.stringify(res.__trpcBatch ? [value] : value));
 }
 function ok(res: any, value: unknown) { return respond(res, 200, { result: { data: superjson.serialize(value) } }); }
@@ -192,15 +166,15 @@ export default async function trpc(req: any, res: any) {
         return fail(res, 401, "Chave administrativa inválida");
       }
       const sessionToken = tokenForAdmin();
-      res.setHeader("Set-Cookie", `rbxis_session_v3=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
+      res.setHeader("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
       return ok(res, { success: true, username: ADMIN_KEY, sessionToken });
     }
+
     if (path === "auth.login") {
       const accessKey = String(data.accessKey ?? "").trim();
       const deviceId = String(data.deviceId ?? "").trim().slice(0, 160);
       if (!accessKey || deviceId.length < 8) return fail(res, 400, "Informe uma key válida e permita a identificação do dispositivo");
-      const keys = (await listAllMockKeys()).map(normalize);
-      const key = keys.find((item) => item.key === accessKey);
+      const key = (await listAllLicenses()).find(item => item.key === accessKey);
       if (!key) return fail(res, 401, "Key inválida");
       if (key.status === "blocked") return fail(res, 403, "Esta key foi bloqueada pelo administrador");
       if (key.status === "revoked") return fail(res, 403, "Esta key foi revogada");
@@ -209,52 +183,50 @@ export default async function trpc(req: any, res: any) {
       const activatedNow = !key.activatedAt;
       const now = Math.floor(Date.now() / 1000);
       const activatedAt = key.activatedAt || now;
-      const activationExpiresAt = key.expiresAt || activationExpirySeconds(key.type ?? "daily", Number(key.expire || 1), activatedAt);
-      const updated = normalize(await mockRequest<MockKey>(`/${encodeURIComponent(key.id ?? key.key)}`, { method: "PUT", body: JSON.stringify({ device: deviceId, used: true, activatedAt, expiresAt: activationExpiresAt, onlineAt: now }) }));
+      const expiresAt = key.expiresAt || activationExpirySeconds(key.type, Number(key.expire || 1), activatedAt);
+      const updated = await updateLicenseById(key.id ?? "", { device: deviceId, used: true, activatedAt, expiresAt, onlineAt: now });
       const sessionToken = tokenForUser(updated);
-      res.setHeader("Set-Cookie", `rbxis_session_v3=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
+      res.setHeader("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
       return ok(res, { success: true, username: updated.key, expiresAt: updated.expiresAt ? new Date(updated.expiresAt * 1000) : null, sessionToken, activatedNow });
     }
+
     if (path === "auth.me") {
       const session = readSession(req);
       if (!session) return ok(res, null);
       if (session.role === "admin") return ok(res, { role: "admin", username: ADMIN_KEY, name: ADMIN_KEY, email: null });
-      const key = (await listAllMockKeys()).map(normalize).find((item) => item.key === session.accessKey);
+      const key = (await listAllLicenses()).find(item => item.key === session.accessKey);
       if (!key || key.status === "revoked" || key.status === "blocked" || (key.expiresAt && key.expiresAt <= Math.floor(Date.now() / 1000))) return ok(res, null);
-      return ok(res, { role: "user", username: key.key, name: key.key, email: null, planId: key.type ?? "daily", expiresAt: key.expiresAt ? new Date(key.expiresAt * 1000) : new Date("2099-12-31T23:59:59Z"), deviceId: key.device || null });
+      return ok(res, { role: "user", username: key.key, name: key.key, email: null, planId: key.type, expiresAt: key.expiresAt ? new Date(key.expiresAt * 1000) : new Date("2099-12-31T23:59:59Z"), deviceId: key.device || null });
     }
-    if (path === "auth.logout") { res.setHeader("Set-Cookie", "rbxis_session_v3=; Path=/; HttpOnly; Max-Age=0"); return ok(res, { success: true }); }
-    if (path === "generator.generate" || path === "generator.history" || path === "generator.favorites" || path === "generator.toggleFavorite") {
+
+    if (path === "auth.logout") {
+      res.setHeader("Set-Cookie", `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+      return ok(res, { success: true });
+    }
+
+    if (["generator.generate", "generator.history", "generator.favorites", "generator.toggleFavorite"].includes(path)) {
       const session = readSession(req);
       if (!session || session.role !== "user") return fail(res, 403, "O gerador é exclusivo para usuários");
-      const userKey = currentUserKey(session, (await listAllMockKeys()).map(normalize));
+      const userKey = currentUserKey(session, await listAllLicenses());
       if (!userKey) return fail(res, 403, "A licença não está ativa");
-      const history = Array.isArray(userKey.history) ? userKey.history : [];
-      if (path === "generator.history" || path === "generator.favorites") return ok(res, history.filter((item) => path === "generator.history" || item.favorite));
+      const license = asLicense(userKey);
+      if (license.status !== "active" || license.expiresAt.getTime() <= Date.now()) return fail(res, 403, "A licença não está ativa");
+      const history = Array.isArray(userKey.history) ? userKey.history as Array<Record<string, any>> : [];
+      if (path === "generator.history" || path === "generator.favorites") return ok(res, history.filter(item => path === "generator.history" || item.favorite));
       if (path === "generator.toggleFavorite") {
-        const id = Number(data.historyId); const next = history.map((item) => item.id === id ? { ...item, favorite: !item.favorite } : item);
-        await mockRequest<MockKey>(`/${encodeURIComponent(userKey.id ?? userKey.key)}`, { method: "PUT", body: JSON.stringify({ history: next }) });
+        const id = Number(data.historyId);
+        const next = history.map(item => item.id === id ? { ...item, favorite: !item.favorite } : item);
+        await updateLicenseById(userKey.id ?? "", { history: next });
         return ok(res, { success: true });
       }
       const values = buildSensitivity(`${userKey.key}:${data.operatingSystem}:${data.device}:${data.performance}`, String(data.device ?? ""));
       const record = { id: Date.now(), operatingSystem: data.operatingSystem, device: data.device, performance: data.performance, ...values, favorite: false, createdAt: new Date().toISOString() };
-      await mockRequest<MockKey>(`/${encodeURIComponent(userKey.id ?? userKey.key)}`, { method: "PUT", body: JSON.stringify({ history: [record, ...history].slice(0, 100), onlineAt: Math.floor(Date.now() / 1000) }) });
+      await updateLicenseById(userKey.id ?? "", { history: [record, ...history].slice(0, 100), onlineAt: Math.floor(Date.now() / 1000) });
       return ok(res, { values, historyId: record.id });
     }
+
     if (!readAdminSession(req)) return fail(res, 401, "Sessão administrativa inválida");
 
-    const raw = (await listAllMockKeys()).map(normalize);
-    if (path === "admin.licenses") return ok(res, raw.map(asLicense));
-    if (path === "admin.stats") {
-      const licenses = raw.map(asLicense); const active = licenses.filter((x) => x.status === "active");
-      return ok(res, { totalLicenses: licenses.length, activeLicenses: active.length, revokedLicenses: licenses.filter((x) => x.status === "revoked").length, blockedLicenses: licenses.filter((x) => x.status === "blocked").length, boundDevices: licenses.filter((x) => Boolean(x.deviceId)).length });
-    }
-    if (path === "admin.resetAll") {
-      if (data.confirm !== true) return fail(res, 400, "Confirme o reset total antes de excluir as keys");
-      for (const key of raw) await mockRequest<void>(`/${encodeURIComponent(key.id ?? key.key)}`, { method: "DELETE" });
-      return ok(res, { success: true, count: raw.length });
-    }
-    const match = (id: number) => raw.find((value) => numericId(value) === id);
     if (path === "admin.createLicense") {
       const planId = String(data.planId ?? "daily");
       const durationValue = Number(data.durationValue);
@@ -266,27 +238,68 @@ export default async function trpc(req: any, res: any) {
       if (planId === "hourly" && (durationValue !== 1 || durationUnit !== "hours")) return fail(res, 400, "O plano de 1 hora precisa ter duração fixa de 1 hora");
       if (planId === "monthly" && (durationValue !== 30 || durationUnit !== "days")) return fail(res, 400, "O plano de 30 dias tem duração fixa de 30 dias");
       if (planId !== "hourly" && durationUnit === "hours") return fail(res, 400, "A unidade horas é reservada ao plano de 1 hora");
+      const type = planId === "hourly" ? "hourly" : planId === "weekly" ? "weekly" : planId === "monthly" ? "monthly" : planId === "yearly" ? "yearly" : planId === "perm" ? "perm" : "daily";
+      const expire = type === "perm" ? 0 : type === "hourly" ? durationValue : durationDays(durationValue, durationUnit);
       const now = Math.floor(Date.now() / 1000);
-      const type = planId === "hourly" ? "hourly" : planId === "weekly" ? "weekly" : planId === "monthly" ? "monthly" : planId === "perm" ? "perm" : "daily";
-      const permanent = type === "perm";
-      const expire = permanent ? 0 : type === "hourly" ? 1 : type === "weekly" ? 7 : type === "monthly" ? 30 : 1;
-      const results = await Promise.allSettled(Array.from({ length: quantity }, () => mockRequest<MockKey>("", { method: "POST", body: JSON.stringify({ key: `LUCK-${type}-${randomBytes(6).toString("hex").toUpperCase()}`, username, used: false, device: "", expire, type, createdAt: now, activatedAt: 0, expiresAt: 0, status: "active" }) })));
-      const keys = results.flatMap((result) => result.status === "fulfilled" ? [asLicense(result.value)] : []);
-      if (keys.length === 0) return fail(res, 400, "Não foi possível criar nenhuma key. Tente novamente.");
-      return ok(res, { keys, count: keys.length, failed: quantity - keys.length });
+      const records = await createLicenses(Array.from({ length: quantity }, () => ({ username, type, expire, now })));
+      const keys = records.map(asLicense);
+      return ok(res, { keys, count: keys.length, failed: 0 });
     }
-    const id = Number(data.id); const current = match(id);
+
+    const raw = await listAllLicenses();
+    if (path === "admin.licenses") return ok(res, raw.map(asLicense));
+    if (path === "admin.stats") {
+      const licenses = raw.map(asLicense);
+      return ok(res, { totalLicenses: licenses.length, activeLicenses: licenses.filter(item => item.status === "active").length, revokedLicenses: licenses.filter(item => item.status === "revoked").length, blockedLicenses: licenses.filter(item => item.status === "blocked").length, boundDevices: licenses.filter(item => Boolean(item.deviceId)).length });
+    }
+    if (path === "admin.resetAll") {
+      if (data.confirm !== true) return fail(res, 400, "Confirme o reset total antes de excluir as keys");
+      const result = await deleteLicensesByIds(raw.map(key => key.id ?? ""));
+      return ok(res, { success: true, count: result.count });
+    }
+
+    const current = raw.find(value => numericId(value) === Number(data.id));
     if (!current) return fail(res, 404, "Licença não encontrada");
-    if (path === "admin.deleteLicense") { await mockRequest(`/${encodeURIComponent(current.id ?? current.key)}`, { method: "DELETE" }); return ok(res, { success: true }); }
-    const patch: any = {};
+    if (path === "admin.deleteLicense") {
+      await deleteLicenseById(current.id ?? "");
+      return ok(res, { success: true });
+    }
+
+    const patch: Partial<LicenseRecord> = {};
     if (path === "admin.revokeLicense") patch.status = "revoked";
     else if (path === "admin.blockLicense") patch.status = "blocked";
-    else if (path === "admin.resetDevice") { patch.device = ""; patch.activatedAt = 0; patch.used = false; patch.expiresAt = 0; }
-    else if (path === "admin.extendLicense") patch.expiresAt = addDuration(new Date((current.expiresAt ?? 0) * 1000), Number(data.durationValue), String(data.durationUnit));
-    else if (path === "admin.updateLicense") { if (data.status) patch.status = data.status; if (data.planId) { patch.type = data.planId; if (data.planId === "hourly" && current.type !== "hourly") { patch.expire = 1; patch.expiresAt = current.activatedAt ? activationExpirySeconds("hourly", 1, current.activatedAt) : 0; } if (data.planId === "monthly") { patch.expire = 30; patch.expiresAt = current.activatedAt ? activationExpirySeconds("monthly", 30, current.activatedAt) : 0; } } if (data.durationValue && data.durationUnit) { patch.expire = (data.planId === "hourly" || (!data.planId && current.type === "hourly")) && data.durationUnit === "hours" ? Number(data.durationValue) : durationDays(Number(data.durationValue), String(data.durationUnit)); patch.expiresAt = addDuration(new Date(), Number(data.durationValue), String(data.durationUnit)); } }
-    else return fail(res, 404, `Procedure not found: ${path}`);
-    return ok(res, asLicense(await mockRequest<MockKey>(`/${encodeURIComponent(current.id ?? current.key)}`, { method: "PUT", body: JSON.stringify(patch) })));
-  } catch (error: any) { return fail(res, 500, error?.message ?? "Internal server error"); }
-}
+    else if (path === "admin.resetDevice") {
+      patch.device = "";
+      patch.activatedAt = 0;
+      patch.used = false;
+      patch.expiresAt = 0;
+      patch.onlineAt = 0;
+    } else if (path === "admin.extendLicense") {
+      const now = Math.floor(Date.now() / 1000);
+      const start = current.expiresAt > now ? new Date(current.expiresAt * 1000) : new Date();
+      patch.expiresAt = addDuration(start, Number(data.durationValue), String(data.durationUnit));
+      patch.status = "active";
+    } else if (path === "admin.updateLicense") {
+      if (data.status && ["active", "revoked", "blocked"].includes(String(data.status))) patch.status = data.status;
+      if (data.planId) {
+        const nextType = String(data.planId);
+        patch.type = nextType;
+        if (nextType === "hourly" && current.type !== "hourly") patch.expire = 1;
+        else if (nextType === "weekly") patch.expire = 7;
+        else if (nextType === "monthly") patch.expire = 30;
+        else if (nextType === "yearly") patch.expire = 365;
+        else if (nextType === "perm") patch.expire = 0;
+        if (current.activatedAt) patch.expiresAt = activationExpirySeconds(nextType, Number(patch.expire ?? current.expire), current.activatedAt);
+      }
+      if (data.durationValue && data.durationUnit) {
+        patch.expire = (data.planId === "hourly" || (!data.planId && current.type === "hourly")) && data.durationUnit === "hours" ? Number(data.durationValue) : durationDays(Number(data.durationValue), String(data.durationUnit));
+        patch.expiresAt = addDuration(new Date(), Number(data.durationValue), String(data.durationUnit));
+      }
+    } else return fail(res, 404, `Procedure not found: ${path}`);
 
-void createHash;
+    return ok(res, asLicense(await updateLicenseById(current.id ?? "", patch)));
+  } catch (error: unknown) {
+    if (error instanceof LicenseApiError) return fail(res, error.httpStatus, error.message);
+    return fail(res, 500, "Internal server error");
+  }
+}

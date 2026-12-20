@@ -4,7 +4,7 @@ import { z } from "zod";
 import { DURATION_UNITS, OPERATING_SYSTEMS, PERFORMANCE_LEVELS } from "../shared/rbxis";
 import {
   createHistory,
-  createProductLicense,
+  createProductLicenses,
   getActiveLicenseSession,
   getAdminStats,
   getLicenseByCredentials,
@@ -140,11 +140,9 @@ export const appRouter = router({
       .input(createLicenseSchema)
       .mutation(async ({ input }) => {
         const { quantity, ...licenseInput } = input;
-        const expiresAt = addDuration(new Date(), input.durationValue, input.durationUnit);
-        const results = await Promise.allSettled(Array.from({ length: quantity }, () => createProductLicense({ ...licenseInput, expiresAt })));
-        const keys = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+        const keys = await createProductLicenses(licenseInput, quantity);
         if (keys.length === 0) throw new TRPCError({ code: "BAD_REQUEST", message: "Não foi possível criar nenhuma key. Tente novamente." });
-        return { keys, count: keys.length, failed: quantity - keys.length };
+        return { keys, count: keys.length, failed: 0 };
       }),
     updateLicense: rbxisAdminProcedure
       .input(z.object({ id: z.number().int().positive(), status: statusSchema.optional(), planId: z.string().min(1).max(40).optional(), durationValue: z.number().int().min(1).max(3650).optional(), durationUnit: durationUnitSchema.optional() }))
